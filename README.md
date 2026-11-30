@@ -1,0 +1,248 @@
+# Qwen2.5 on Android with ExecuTorch
+
+This app uses Qwen/Qwen2.5-0.5B-Instruct on the CPU with XNNPACK, float32 weights, custom SDPA and KV-cache operators, and a 256-token context. The default prompt is “Explain ELSS in two short sentences.” The default output limit is 64 tokens.
+
+## Build and provision
+
+These setup instructions assume an x86-64 Linux development machine. Use Android Studio with Android SDK 37 installed. For terminal builds, set `JAVA_HOME` to the JDK configured in Android Studio and `ANDROID_HOME` to your Android SDK directory. Enable USB debugging and authorize the development computer on the phone. The commands below target one USB-connected device.
+
+```sh
+export PATH="$ANDROID_HOME/platform-tools:$PATH"
+./gradlew :app:assembleDebug
+adb devices -l
+adb -d install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Download the pinned Qwen checkpoint and tokenizer using the instructions below. Export the checkpoint with Optimum ExecuTorch using the `xnnpack` recipe, FP32, a 256-token context, `use_custom_sdpa=True`, and `use_custom_kv_cache=True`. Place the resulting `model.pte` and the original `tokenizer.json` in `build/phone-artifacts/qwen-xnnpack`, or adjust `artifacts` in the command below. See the [Optimum export guide](https://huggingface.co/docs/optimum-executorch/guides/export). Stream them into private app storage with the debug build’s `run-as` access. Close the app before replacing files and allow at least 2.54 GB of free storage, plus room for any previous copy during replacement.
+
+```sh
+set -euo pipefail
+artifacts=build/phone-artifacts/qwen-xnnpack
+app=com.example.qwenexecutorch
+adb -d shell am force-stop "$app"
+adb -d shell run-as "$app" mkdir -p no_backup/qwen
+for file in tokenizer.json model.pte; do
+    dd if="$artifacts/$file" bs=1M status=none |
+        adb -d shell -T run-as "$app" dd of="no_backup/qwen/$file.part" bs=1M
+    local_size=$(stat -c %s "$artifacts/$file")
+    remote_size=$(adb -d shell run-as "$app" stat -c %s "no_backup/qwen/$file.part")
+    test "$local_size" = "$remote_size"
+    adb -d shell run-as "$app" mv "no_backup/qwen/$file.part" "no_backup/qwen/$file"
+done
+adb -d shell am start -n "$app/.MainActivity"
+```
+
+`model.pte` is 2,521,036,672 bytes and `tokenizer.json` is 11,421,884 bytes. The Android app reads the saved tokenizer vocabulary and merges and implements the no-tools, one-user branch of the saved template. Both inference inputs are local and inference can run offline.
+
+## Compatibility
+
+- The installed reference environment uses ExecuTorch 1.6.0, Torch 2.15.0+cu132, Transformers 5.0.0rc1, tokenizers 0.22.2, and Optimum ExecuTorch 0.2.0.dev0. The Optimum checkout was installed from the main-branch ZIP with SHA-256 `39184870d04c8326c37ed1027c4e932e3066752a54361ec32754bc4311a06784`. These are the observed environment versions.
+- The Android build uses the official **ExecuTorch 1.6.0 XNNPACK AAR** from the release bucket, with SoLoader 0.10.5 and fbjni 0.7.0 as specified for direct AAR integration. Maven Central did not publish the matching 1.6.0 Android artifact when checked. The downloaded AAR matched the published SHA-256 `e7b396227f0911938d4e6e3a6d1fbb1a4c2cffb243faf7a513d7d3f9c96a1cc7`. [ExecuTorch Android integration](https://docs.pytorch.org/executorch/stable/using-executorch-android.html) · [Pinned XNNPACK AAR](https://ossci-android.s3.amazonaws.com/executorch/release/1.6.0-xnnpack/executorch.aar)
+- The saved PTE exposes `forward(input_ids, cache_position)`. On the host, the input tensor bounds were `int64[1,255]` and `int64[255]` and the output bound was `float32[1,255,151936]`. Android uses the generic `Module` API and mirrors the Optimum tensor loop with parallel prefill, single-token decode, greedy argmax and EOS ID 151645. Tokenization and decoding use the supplied Hugging Face JSON, including NFC, Qwen's pre-tokenization, byte-level BPE, and special-token handling. [Optimum export guide](https://huggingface.co/docs/optimum-executorch/guides/export) · [Optimum runtime source](https://github.com/huggingface/optimum-executorch/blob/main/optimum/executorch/modeling.py)
+
+## Run and troubleshoot
+
+1. Tap **Check default prompt token IDs**. It compares Android's token IDs against the 38 IDs produced by the Python tokenizer with `apply_chat_template(..., tokenize=False, add_generation_prompt=True)` followed by `encode`.
+2. Tap **Load Model**. The model-load timer covers the mmap and preparation of `forward`. Tokenizer initialization is outside this timer.
+3. Set **Maximum new tokens** to `4` and tap **Generate** for a smoke run. Set it back to `64` and generate again for the default run. The generation timer includes tokenization, model execution, and decoding, and generation may end before the limit at EOS.
+
+For a missing file, rerun provisioning and check both sizes with `adb -d shell run-as com.example.qwenexecutorch stat -c %s no_backup/qwen/model.pte no_backup/qwen/tokenizer.json`. For an operator, backend, or JNI error, use `adb -d logcat -d -s QwenExperiment AndroidRuntime` and confirm the original PTE and pinned AAR. For a native allocation failure or process termination, check available RAM and the exit reason with `adb -d shell dumpsys activity exit-info com.example.qwenexecutorch`. The memory-mapped file size is only part of the RAM demand because XNNPACK also allocates working memory and packed weights.
+
+## Verified results
+
+The debug APK built successfully, installed over USB, and ran on a Motorola razr 50 with Android 16 (API 36) and ABI `arm64-v8a`. ADB reported 7,596,288 KiB total RAM, around 3,174,260 KiB free including reclaimable cache after loading, and 105 GB free on `/data` before transfer. After generation, the app used about 2.17 GiB PSS in a single `dumpsys meminfo` snapshot. That is a point-in-time measurement.
+
+Both transferred artifacts matched the host SHA-256 hashes. The PTE references `llama::custom_sdpa` and `llama::update_cache`. Both names are present in the downloaded ARM64 runtime, and the successful phone runs exercised the existing export. The APK declared no Internet permission. The app matched all 38 Python prompt IDs and loaded the original model in **4.351 s**.
+
+| Run | Requested new tokens | Generated tokens | Generation wall time |
+| --- | ---: | ---: | ---: |
+| Android smoke test | 4 | 4 | 1.765 s |
+| Android default, repeated after smoke test | 64 | 60, stopped at EOS | 11.151 s |
+| Python host reference | 64 | 60, stopped at EOS | 28.69 s |
+
+The four-token output was `ELSS stands for`. The default output matched the Python host run exactly:
+
+> ELSS stands for "Elusive, Long, Short, and Slow." It is a term used in the context of the Chinese language, particularly in the field of artificial intelligence, to describe a situation where a task or problem is extremely difficult to solve, but it is not impossible to achieve.
+
+The experiment reproduces the model's erroneous answer. The Python script reported 0.00 s for its model-load call, which leaves deferred native preparation in its generation time. The Android timer explicitly includes forward-method preparation. The existing export ran as-is after the ADB transfer. The debug app and both verified artifacts are installed on the phone.
+
+## Vulkan GPU smoke test
+
+The Qwen measurements above are **CPU-only XNNPACK**. The Vulkan probe uses a separate debug application ID (`com.example.qwenexecutorch.vulkanprobe`) and a dedicated test model.
+
+On 21 November 2026, ADB reported a Mali-G615 MC2 device with Vulkan 1.3.247. A float32 ReLU graph executed successfully with ExecuTorch 1.6.0 Vulkan. The serialized forward method contained one `VulkanBackend` delegate and zero portable operators. On the phone, the runtime reported `VulkanBackend` and returned the exact expected values `[0.0, 0.5, 3.0, 0.0]` from `[-2.0, 0.5, 3.0, -4.0]`. This verifies GPU execution for the probe graph. [ExecuTorch Vulkan backend](https://docs.pytorch.org/executorch/stable/backends/vulkan/vulkan-overview.html)
+
+Reproduce the probe from the project root with the Android toolchain and a Python environment containing PyTorch and ExecuTorch 1.6.0.
+
+```sh
+mkdir -p build/phone-artifacts/vulkan-probe
+probe_aar="$PWD/build/phone-artifacts/vulkan-probe/executorch-1.6.0.aar"
+curl -fsSL https://ossci-android.s3.amazonaws.com/executorch/release/1.6.0-vulkan/executorch.aar -o "$probe_aar"
+sha256sum "$probe_aar"
+# Expected: c2c15d39d6f33f01444671c1bfcec55b2c88b1f93de0c11f11b46ffece610d9f
+
+CUDA_VISIBLE_DEVICES= python -c '
+import torch
+from pathlib import Path
+from executorch.exir import to_edge_transform_and_lower
+from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
+inputs = (torch.tensor([[-2.0, 0.5, 3.0, -4.0]]),)
+graph = torch.export.export(torch.nn.ReLU(), inputs)
+program = to_edge_transform_and_lower(graph, partitioner=[VulkanPartitioner()]).to_executorch()
+plan = program.executorch_program.execution_plan[0]
+assert [delegate.id for delegate in plan.delegates] == ["VulkanBackend"] and not plan.operators
+Path("build/phone-artifacts/vulkan-probe/vulkan-relu.pte").write_bytes(program.buffer)
+'
+./gradlew -PvulkanProbeAar="$probe_aar" :app:assembleDebug :app:assembleDebugAndroidTest
+adb -d install -r app/build/outputs/apk/debug/app-debug.apk
+adb -d install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+app=com.example.qwenexecutorch.vulkanprobe
+adb -d shell run-as "$app" mkdir -p no_backup
+dd if=build/phone-artifacts/vulkan-probe/vulkan-relu.pte status=none |
+    adb -d shell -T run-as "$app" dd of=no_backup/vulkan-relu.pte
+adb -d shell am instrument -w -r -e class com.example.qwenexecutorch.VulkanProbeTest "$app.test/androidx.test.runner.AndroidJUnitRunner"
+adb -d logcat -d -s VulkanProbe
+```
+
+ExecuTorch selects delegates when it lowers a model. The original XNNPACK Qwen artifact therefore requires a fresh export to exercise Vulkan. For Qwen, check which forward operators remain outside Vulkan before claiming full GPU coverage. The Android generation loop still uses the CPU for tokenization, greedy token selection, and scheduling.
+
+### Full Qwen export attempt
+
+The earlier memory-limited export stopped during PTE writing. The subsequent laptop export completed and produced a 2,521,050,628-byte float32 PTE. Its serialized forward plan contains one `VulkanBackend` delegate and one portable operator, `aten::embedding.out`. This is a mixed GPU/CPU graph.
+
+The completed PTE and original tokenizer were transferred to the Vulkan probe app and verified against their host SHA-256 hashes. On the razr 50, the original tokenizer matched all 38 reference prompt IDs, then ExecuTorch 1.6.0 aborted during `Module.loadMethod("forward")` on two runs. Android recorded a native `SIGABRT` with message `ptr` in fbjni's C++ exception translation. Both runs stopped before generation. The delegated ReLU control passed between the two Qwen attempts.
+
+A native LLDB breakpoint on the razr 50 caught the same PTE's original `vkcompute::vkapi::Error` before fbjni translated it. The exception came from `sdpa_impl` at [ExecuTorch 1.6.0 SDPA.cpp:698](https://github.com/pytorch/executorch/blob/4776f71b6f0daa5dfc7d758d5836fc1cc0d40154/backends/vulkan/runtime/graph/ops/impl/SDPA.cpp#L698). Vulkan requires the attention scale argument to be absent (`None`), but this export supplied an explicit scale. The failed check explains the repeatable model-preparation abort. The tested artifact retained its original precision and contents.
+
+For a native debugger session, run the instrumentation method `VulkanProbeTest#prepareQwenWithNativeDebugger` with `-e nativeDebug true`. It opens the PTE and waits up to three minutes. Attach a debugger before creating the `no_backup/prepare-vulkan-qwen` directory inside the probe app with `adb shell run-as com.example.qwenexecutorch.vulkanprobe mkdir no_backup/prepare-vulkan-qwen`. The gate releases forward preparation. Remove the empty gate directory with `rmdir` before a repeat session.
+
+After building and installing the Vulkan debug and instrumentation APKs as above, provision the completed artifact and run the targeted Qwen test.
+
+```sh
+qwen_pte=build/phone-artifacts/vulkan-mixed/model.pte
+tokenizer=build/phone-artifacts/qwen-hf/tokenizer.json
+app=com.example.qwenexecutorch.vulkanprobe
+adb -d shell run-as "$app" mkdir -p no_backup
+dd if="$tokenizer" bs=1M status=none |
+    adb -d shell -T run-as "$app" dd of=no_backup/tokenizer.json bs=1M
+dd if="$qwen_pte" bs=1M status=none |
+    adb -d shell -T run-as "$app" dd of=no_backup/vulkan-qwen.pte bs=1M
+sha256sum "$tokenizer" "$qwen_pte"
+adb -d shell run-as "$app" sha256sum no_backup/tokenizer.json no_backup/vulkan-qwen.pte
+adb -d shell am instrument -w -r -e vulkanQwen true \
+    -e class 'com.example.qwenexecutorch.VulkanProbeTest#qwenGenerationUsesVulkanDelegate' \
+    "$app.test/androidx.test.runner.AndroidJUnitRunner"
+adb -d logcat -d -b crash
+```
+
+Check the instrumentation result text. A crashed target may still leave the `adb shell am instrument` command with exit status zero.
+
+### Mainline Vulkan result
+
+On 21 November 2026, an ARM64 Release native runtime from ExecuTorch commit `c1ab845be19a341330ad3f0ae2883ba6655db168` passed the ReLU control and the Qwen instrumentation test on the Motorola razr 50. This commit handles explicit attention scale. The Vulkan PTE retained SHA-256 `70a2003812d5ae79de97b011f431a936877951a8561424b07a5ca8d11004fe84`, and all 38 prompt IDs matched the CPU reference. The runtime reported `VulkanBackend`, with the input embedding still running as a portable CPU operator. [Mainline attention change](https://github.com/pytorch/executorch/blob/c1ab845be19a341330ad3f0ae2883ba6655db168/backends/vulkan/runtime/graph/ops/impl/SDPA.cpp#L777-L790)
+
+| Measurement | Mainline Vulkan + CPU | XNNPACK CPU baseline |
+| --- | ---: | ---: |
+| Model load and forward preparation | 8.926 s | 4.351 s |
+| Four-token generation | 2.798 s | 1.765 s |
+| Default generation, 60 tokens through EOS | 14.247 s | 11.151 s |
+
+The four-token result was `ELSS stands for`, and the default output matched the CPU baseline above. These are single-run wall times. The mainline test used instrumentation and the CPU baseline used the app UI.
+
+The locally built AAR is at `.gradle/executorch-main-build/aar/executorch.aar` with SHA-256 `f542bc3e3f563b67467815fd8e91a499662d287562427df245d16001ac603843`. To repeat the build, check out the pinned commit with recursive submodules and run the upstream Android build script with `ANDROID_ABIS=arm64-v8a EXECUTORCH_BUILD_VULKAN=ON EXECUTORCH_CMAKE_BUILD_TYPE=Release`. This build used NDK r28c, Android SDK Platform 34, Temurin 17, CMake 3.31.10, and shaderc 2026.1. To repeat the phone validation, use this AAR as `-PvulkanProbeAar` in the probe commands above. [Upstream Android build guide](https://github.com/pytorch/executorch/blob/c1ab845be19a341330ad3f0ae2883ba6655db168/docs/source/using-executorch-android.md#building-from-source)
+
+### Embedding delegated to Vulkan
+
+The raised-limit float32 export is 1,976,517,124 bytes, about 519 MiB smaller than the mixed Vulkan/CPU PTE. SHA-256 is `e95b101e5cf5d627635c23f59a0402ae44602e4134c9eac461ced396f6d6a097`. Its forward plan contains one `VulkanBackend` delegate and zero portable operators. Tokenization and greedy token selection still execute on the CPU outside the forward graph.
+
+Both tests passed on the razr 50 with the same mainline AAR. All 38 prompt IDs and both 60-token outputs matched the CPU reference. The default request took 15.423 s on the first run and 12.914 s on the second run. The second run loaded in 8.876 s and generated the four-token output `ELSS stands for` in 2.543 s. These default times bracket the 14.247 s mixed run and both exceed the single 11.151 s XNNPACK baseline. The measurements leave the effect of moving embedding to Vulkan inconclusive.
+
+Provision the artifact as `no_backup/vulkan-qwen-embedding.pte` in the same probe app and add `-e vulkanEmbedding true` to the Qwen instrumentation command. The original mixed PTE is selected when this argument is omitted.
+
+## MediaTek FP16 projection test
+
+The Motorola razr 50 reports platform `MT6878`. Its public NNAPI exposes `mtk-mdla_shim` and `mtk-neuron_shim`, both version 7.2.4 and both reported as accelerators. The native probe compiled a single fully connected operator for one selected MediaTek device at a time. FP16 inputs, weights, bias, and outputs were used. The Android CPU reference device was excluded from compilation.
+
+The fixture came from Qwen2.5-0.5B-Instruct snapshot `7ae557604adf67be50417f59c2c2f167def9a775`. It contains the first attention layer's 896 × 896 query projection and bias, with the normalized embedding for token 840 as input. Both selected devices produced all 896 outputs with zero absolute error against the FP16-rounded host reference.
+
+Full Qwen generation through ExecuTorch NeuroPilot remains blocked. The MediaTek preprocessing code in both v1.6.0 and the checked mainline source accepts `mt6989`, `mt6991`, and `mt6993`; this phone reports `mt6878`. A compatible vendor compiler and Android runtime kit are also needed. [ExecuTorch MediaTek backend](https://docs.pytorch.org/executorch/stable/backends-mediatek.html)
+
+## Motorola Edge 70 Pro full Qwen benchmark
+
+On 26 November 2026, the Edge 70 Pro (`mt6899`, Android 16, `arm64-v8a`, Mali-G720 MC8) ran the original FP32 XNNPACK model and both FP32 Vulkan exports. The Vulkan exports were regenerated on the desktop from Qwen snapshot `7ae557604adf67be50417f59c2c2f167def9a775`. Both matched the earlier razr 50 SHA-256 hashes. XNNPACK used ExecuTorch 1.6.0. Vulkan used the mainline AAR pinned above.
+
+The same instrumentation test validated all 38 prompt IDs, timed model load and forward preparation, ran a four-token warm-up, then timed three generations with a 64-token limit. Each complete generation stopped at EOS after 60 tokens and reproduced the baseline text.
+
+| Backend | Load and preparation | Four-token warm-up | Default runs | Median |
+| --- | ---: | ---: | --- | ---: |
+| XNNPACK CPU | 1.944 s | 1.306 s | 5.898, 5.683, 5.737 s | 5.737 s |
+| Vulkan with CPU embedding | 6.440 s | 1.813 s | 7.353, 7.176, 7.128 s | 7.176 s |
+| Vulkan with delegated embedding | 8.632 s | 1.191 s | 6.593, 6.532, 6.699 s | 6.593 s |
+
+The fully delegated Vulkan forward graph reduced median generation time by about 8% relative to the mixed graph. XNNPACK had the shortest median generation time and the shortest load time. Tokenization and greedy token selection still ran on the CPU for both Vulkan exports. Full Qwen inference on the NPU had no measurement because the stock NeuroPilot exporter rejects `mt6899`.
+
+After provisioning the relevant artifact, target `VulkanProbeTest#benchmarkFullQwenGeneration` with `-e benchmarkQwen true`. Use the baseline package for XNNPACK or the probe package for Vulkan. Add `-e vulkanEmbedding true` to select the fully delegated Vulkan artifact. The benchmark logs timings under `QwenBenchmark`.
+
+## Edge 70 Pro ONNX Runtime NNAPI probe
+
+Qwen2.5-0.5B-Instruct snapshot `7ae557604adf67be50417f59c2c2f167def9a775` was exported with Optimum ONNX 0.1.0 and Transformers 4.57.6 as an FP32 opset 18 decoder with past key/value inputs. The ONNX checker accepted the graph and external data. The artifacts are `build/phone-artifacts/qwen-onnx/model.onnx` (1,125,455 bytes) and `model.onnx_data` (1,976,131,200 bytes). The Android test uses ONNX Runtime 1.32.0.
+
+On the Edge 70 Pro (`mt6899`), the strict session failed to initialize because ONNX Runtime assigned nodes to its CPU provider while fallback was disabled. Allowing CPU fallback returned the expected four-token response in 1.562 s after 9.002 s of session setup. Profiling recorded 11,792 CPU kernel events and zero NNAPI kernel events. The CPU-only control returned the same four tokens in 1.128 s after 5.115 s of setup. These are diagnostic single runs, and profiling was enabled for the fallback run. The tested export provided no NPU execution through ONNX Runtime. ONNX Runtime also reported zero eligible NNAPI partitions and zero of 2,948 graph nodes supported. The separate 64-token CPU request loaded in 4.746 s and generated the same baseline response in 7.690 s, stopping at EOS after 60 tokens.
+
+Build and install the baseline app and instrumentation APKs. Stream `model.onnx`, `model.onnx_data`, and the original Qwen `tokenizer.json` into `no_backup/onnx-qwen/` using the same `run-as` transfer pattern as above. Keep the weights filename alongside the graph. Run `OnnxQwenProbeTest` with `-e onnxMode strict`, `-e onnxMode nnapi`, or `-e onnxMode cpu`. Set `-e onnxTokens 64` for the full default request. The test logs timings and provider counts under `OnnxQwen`.
+
+## POCO X8 Pro Max source-only setup
+
+Use a POCO X8 Pro Max with Android 16 and USB debugging enabled. In HyperOS, enable **Install via USB** for Android Studio deployments. Confirm the target before compiling for NeuroPilot.
+
+```sh
+adb devices -l
+adb shell getprop ro.board.platform  # Expected: mt6991
+adb shell getprop ro.product.cpu.abi # Expected: arm64-v8a
+```
+
+### Download the original Qwen checkpoint
+
+Use the Hugging Face CLI to fetch the exact checkpoint and tokenizer used for the POCO experiment. Keep these in a local artifact directory such as `build/phone-artifacts/qwen-hf`.
+
+```sh
+hf download Qwen/Qwen2.5-0.5B-Instruct \
+  --revision 7ae557604adf67be50417f59c2c2f167def9a775 \
+  --local-dir build/phone-artifacts/qwen-hf
+```
+
+Use these weights for local CPU, Vulkan, and NeuroPilot exports. Keep the tokenizer from the same revision. The Hugging Face checkpoint itself cannot be loaded by the current Android runners. Each backend needs its own export.
+
+### Obtain the MediaTek SDK
+
+Download **NeuroPilot Express SDK 8.0.8, build 20250925** from the [official MediaTek portal](https://neuropilot.mediatek.com/resources/public/npexpress/en/docs/npexpress). Follow MediaTek’s account and access instructions if prompted. Extract your copy under `build/phone-artifacts/neuropilot/sdk`. The kit used for the benchmark contained:
+
+- Linux x86-64 `mtk_neuron` 8.2.23 and `mtk_converter` 8.13.0+public Python wheels.
+- The SDK's `api/NeuronAdapter.h` header.
+- Android arm64 `libneuronusdk_adapter.mtk.so` and `libneuron_buffer_allocator.so`.
+
+Install both wheels in a dedicated **Python 3.10** environment. The converter wheel is tagged `cp310`. The working exporter also used PyTorch 2.14.1+cpu, ExecuTorch 1.5.1, and Transformers 4.57.6. On Linux, the SDK's weight-sharing step needed `libc++.so.1` and its matching C++ ABI library available to the compiler process. The Android build used NDK r28c. Keep the SDK archive, headers, libraries, model weights, and compiled artifacts under local ignored directories.
+
+### Reproduce the NeuroPilot export and runner
+
+Check out upstream ExecuTorch at `c1ab845be19a341330ad3f0ae2883ba6655db168` with its recursive submodules and apply [the local exporter and runner patch](patches/executorch-mt6991-qwen.patch) from that checkout using `git apply` with the path to the patch in this project. Follow the [upstream MediaTek build guide](https://github.com/pytorch/executorch/blob/c1ab845be19a341330ad3f0ae2883ba6655db168/backends/mediatek/README.md) to build the backend and example runner. Use the SDK header from your own download.
+
+Use the example's Qwen2.5-0.5B-Instruct configuration and the downloaded checkpoint and tokenizer. Preserve the example's `config.json` in the directory passed to the exporter. From `examples/mediatek`, run:
+
+```sh
+python model_export_scripts/qwen.py \
+  models/llm_models/weights/Qwen2.5-0.5B-Instruct/config.json \
+  -p FP16 --num_chunks 4 -shapes 38t256c 1t256c --platform DX4
+```
+
+In this patch, `FP16` selects the unquantized export and Neuron’s relaxed FP32 compiler mode. The runner's tensors use FP32, and the accelerator's internal arithmetic precision was unverified. The export produces four target-specific `.pte` chunks and an FP32 embedding table. Follow the [upstream deployment guide](https://github.com/pytorch/executorch/blob/c1ab845be19a341330ad3f0ae2883ba6655db168/examples/mediatek/README.md) to stage them alongside the tokenizer and your Android runtime libraries with ADB.
+
+The verified POCO run used the standalone MediaTek runner. Gradle integration for launching NeuroPilot from the Android app and clean-clone validation remain pending.
+
+
+
+
+
+
+
+

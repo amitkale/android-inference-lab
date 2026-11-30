@@ -1,0 +1,119 @@
+diff --git a/examples/mediatek/executor_runner/mtk_llama_executor_runner.cpp b/examples/mediatek/executor_runner/mtk_llama_executor_runner.cpp
+index dd18916..d291f04 100644
+--- a/examples/mediatek/executor_runner/mtk_llama_executor_runner.cpp
++++ b/examples/mediatek/executor_runner/mtk_llama_executor_runner.cpp
+@@ -92,7 +92,7 @@ DEFINE_uint64(max_response, 50, "Maximum number of tokens to generate.");
+ DEFINE_string(prompt_file, "", "File containing the prompt text.");
+
+ // Global BOS and EOS option for tokenization (encoding)
+-static constexpr int8_t kAddBos = 1;
++DEFINE_bool(add_bos, true, "Prepend the tokenizer's beginning-of-sequence token.");
+ static constexpr int8_t kAddEos = 0;
+
+ using namespace example::llm_helper;
+@@ -242,7 +242,7 @@ Error gen_response(
+     full_response_tokens.push_back(output_token);
+
+     // Stop when output is EOS
+-    if (output_token == tokenizer->eos_tok()) {
++    if (output_token == FLAGS_eos_token) {
+       std::cout << "</eos>" << std::flush;
+       break;
+     }
+@@ -260,10 +260,7 @@ Error gen_response(
+   std::cout << "\n\n[Generated Tokens]\n"
+             << to_string(full_response_tokens) << std::endl;
+
+-  ET_LOG(
+-      Info,
+-      "Token generation speed: %f tok/s",
+-      gen_tok_count / gen_total_time_sec);
++  std::printf("Decode: %zu calls in %.6f s\n", full_response_tokens.size() - 1, gen_total_time_sec);
+
+   return Error::Ok;
+ }
+@@ -273,7 +270,7 @@ Error inference(
+     const std::unique_ptr<Tokenizer>& tokenizer,
+     const std::string& prompt) {
+   // Tokenize input prompt
+-  auto encode_res = tokenizer->encode(prompt, kAddBos, kAddEos);
++  auto encode_res = tokenizer->encode(prompt, FLAGS_add_bos ? 1 : 0, kAddEos);
+   ET_CHECK_OR_RETURN_ERROR(
+       encode_res.ok(), InvalidState, "Tokenizer failed to encode prompt");
+   const auto input_tokens = std::move(encode_res.get());
+@@ -333,7 +330,7 @@ int main(int argc, char** argv) {
+
+   // Prepare timers
+   Timer timer_init(
+-      [](const auto elapsed_sec) { ET_LOG(Info, "Model initialized."); });
++      [](const auto elapsed_sec) { std::printf("Model setup: %.6f s\n", elapsed_sec); });
+   Timer timer_release(
+       [](const auto elapsed_sec) { ET_LOG(Info, "Model released."); });
+
+@@ -349,7 +346,15 @@ int main(int argc, char** argv) {
+   // Run model
+   ET_CHECK_MSG(!FLAGS_prompt_file.empty(), "No prompt file provided.");
+   std::string prompt = read_file(FLAGS_prompt_file);
+-  inference(llama_runtime, tokenizer, prompt);
++  Timer timer_generation([](const auto elapsed_sec) {
++    std::printf("Generation wall time: %.6f s\n", elapsed_sec);
++  });
++  timer_generation.Start();
++  const auto result = inference(llama_runtime, tokenizer, prompt);
++  timer_generation.End();
++  if (result != Error::Ok) {
++    return 1;
++  }
+
+   // Release model
+   timer_release.Start();
+diff --git a/examples/mediatek/model_export_scripts/qwen.py b/examples/mediatek/model_export_scripts/qwen.py
+index 67a53bf..38dfe8c 100644
+--- a/examples/mediatek/model_export_scripts/qwen.py
++++ b/examples/mediatek/model_export_scripts/qwen.py
+@@ -74,7 +74,7 @@ def get_argument_parser():
+         "--precision",
+         type=str,
+         default="A16W8",
+-        choices=["A16W4", "A16W8", "A16W16", "A8W4", "A8W8"],
++        choices=["FP16", "A16W4", "A16W8", "A16W16", "A8W4", "A8W8"],
+         help="Precision to quantize entire model to.",
+     )
+     parser.add_argument(
+@@ -342,15 +342,18 @@ def export_to_et_ir(
+     pre_autograd_aten_dialect = torch.export.export(
+         model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+     ).module()  # NOTE: Will be replaced with export
+-    quantizer = NeuropilotQuantizer()
+-    quantizer.setup_precision(getattr(Precision, precision))
+-    prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
+-    # at this point quant min max are inf
+-    if cal_dataset is not None:
+-        calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
++    if precision == "FP16":
++        converted_graph = pre_autograd_aten_dialect
+     else:
+-        prepared_graph(*example_inputs)  # dummy calibration
+-    converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
++        quantizer = NeuropilotQuantizer()
++        quantizer.setup_precision(getattr(Precision, precision))
++        prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
++        # at this point quant min max are inf
++        if cal_dataset is not None:
++            calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
++        else:
++            prepared_graph(*example_inputs)  # dummy calibration
++        converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
+
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+@@ -435,7 +438,8 @@ def main():
+     config, weight_dir, tokenizer_class, chunk_class = resolve_model_classes(
+         args.config
+     )
+-    tokenizer = tokenizer_class.from_pretrained(weight_dir)
++    if args.dataset is not None:
++        tokenizer = tokenizer_class.from_pretrained(weight_dir)
+     if args.preformatter is not None:
+         preformatter = Preformatter(args.preformatter)
+
