@@ -9,6 +9,7 @@
 /.idea/assetWizardSettings.xml
 .DS_Store
 /build
+/litert-npu-probe/build/
 /captures
 .externalNativeBuild
 .cxx

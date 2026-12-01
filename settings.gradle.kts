@@ -31,4 +31,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "QwenExecuTorch"
 include(":app")
+if (providers.gradleProperty("enableLiteRtNpuProbe").orNull == "true") {
+    include(":litert-npu-probe")
+}
  

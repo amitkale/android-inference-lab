@@ -239,10 +239,78 @@ In this patch, `FP16` selects the unquantized export and Neuron’s relaxed FP32
 
 The verified POCO run used the standalone MediaTek runner. Gradle integration for launching NeuroPilot from the Android app and clean-clone validation remain pending.
 
+## POCO LiteRT-LM experiment
 
+The first candidate is the LiteRT Community artifact [Gemma3-1B-IT_q4_ekv1280_mt6991.litertlm](https://huggingface.co/litert-community/Gemma3-1B-IT/blob/main/Gemma3-1B-IT_q4_ekv1280_mt6991.litertlm). The filename identifies the Q4 variant, 1280-token KV-cache configuration, and MT6991 target. The model repository requires accepting the Gemma terms before downloading through Hugging Face. The exact file revision and checksum are pending download.
 
+ADB verified `mt6991` on the POCO and confirmed Google AI Edge Gallery 1.0.23 (52) with its arm64 `mediatek_runtime_v8` split installed. The [Gallery 1.0.23 source](https://github.com/google-ai-edge/gallery/blob/1.0.23/Android/src/gradle/libs.versions.toml) pins LiteRT-LM Android 0.18.1. The Gallery path uses its packaged runtime.
 
+Open **AI Edge Gallery → AI Chat** and choose the Gemma 3 1B NPU card for the device. Download the model if prompted, then tap **Run**. Record the selected artifact and its revision where available, app version, initialization result, and the runtime logs that identify MediaTek dispatch or fallback. If generation succeeds, record setup time, time to first token, decode rate, output tokens, and the output for a fixed prompt. A CPU or GPU run should use the same prompt and comparable model settings. Gemma deployment results should be kept separate from the Qwen performance comparison.
 
+On 1 December 2026, the POCO reached the AI Chat screen with the standard Gemma3-1B-IT model selected. LiteRT reported that the NPU accelerator could not be registered (`kLiteRtStatusErrorNotFound`) for that session. The logs showed the `LITERT_CL` OpenCL GPU delegate taking all 1,330 nodes in the decode subgraph. This verifies GPU initialization for the selected model. The NPU card was absent from the POCO’s Gallery catalog. Gallery also supports importing a `.litertlm` from a Hugging Face file link or a local file. The gated MT6991 artifact still needs to be downloaded and tested. If the imported model only offers CPU or GPU, use an explicit NPU runner to test the artifact. HyperOS rejected ADB touch injection with an `INJECT_EVENTS` permission error, so model selection and prompt submission require a touch on the phone.
 
+Prompt Lab GPU control. The visible selection was `Gemma3-1B-IT`. After NPU registration reported `kLiteRtStatusErrorNotFound`, initialization logs showed `LITERT_CL` taking all 1,330 decode nodes and all 1,373 nodes in each logged prefill graph. The prompt `Explain ELSS in two short sentences` generated a response defining ELSS as “Extended Legal Services.” No timings or token counts were visible. The active artifact and dispatch logs did not establish a successful MT6991 NPU run.
 
+Prompt Lab NPU run. After choosing the downloaded `Gemma3-1B-IT NPU` entry in **Prompt Lab**, it initialized and answered the same prompt on the POCO. LiteRT logged MediaTek dispatch tensor bindings and identified the backend as `LiteRT NPU Compiled Model` in both prefill and decode. It did not expose profile summaries for that backend. Setup time, time to first token, decode rate, and output token count were not captured. The NPU response defined ELSS as “Extended Length Sales,” while the GPU response defined it as “Extended Legal Services.” Both answers were incorrect for the intended financial meaning. The artifact revision and checksum were not captured from Gallery, so this verifies NPU deployment rather than a matched speed comparison.
 
+### Custom Qwen export for the POCO NPU
+
+The [experimental LiteRT Torch export](https://github.com/google-ai-edge/litert-torch/blob/main/litert_torch/generative/export_hf/experimental/npu_export/litert_lm_npu_export.ipynb) starts from the pinned Hugging Face checkpoint above. LiteRT generated its own prefill/decode graphs with a 128-token prefill signature, a 256-token cache, and a separate embedding graph.
+
+The Linux host used Python 3.12, CPU PyTorch 2.14.1, LiteRT Torch 0.10.0, LiteRT 2.3.0, TensorFlow CPU 2.22.0, LiteRT-LM Builder 0.18.1, and the MediaTek compiler wheel `ai-edge-litert-sdk-mediatek==2.4.1`. Builder 0.20.0 dropped the `TfLiteModelType` API expected by this exporter. Use separate input and output bundles for compilation. The combined export/compile command passes the same path as both input and output, and the compiler's overwrite step deletes its input.
+
+The `dynamic_wi8_afp32` recipe produced a 647,363,232-byte bundle. The host plugin accepted `mt6991` and loaded Neuron 8.2.30. It rejected multiple `FULLY_CONNECTED` layers during prefill/decode compilation with `Bias should be floating point type`. A second export with `--model_dtype=float32 --quantization_recipe=none` compiled successfully using the same plugin and target. The raw bundle was 2,525,067,936 bytes and the compiled `qwen2.5-0.5b-mt6991.litertlm` was 2,226,649,760 bytes (SHA-256 `1f3099ae83b1f080a60fdd7a12278b1407fa1fb45c03e6f15e1a30b732b0190a`). The export settings describe the source graph. The compiler's internal arithmetic precision and on-device delegation coverage require separate verification.
+
+To reproduce from the project root after preparing the pinned checkpoint and Python environment, export the raw bundle first, then invoke the compiler with a separate destination.
+
+```sh
+checkpoint=build/phone-artifacts/qwen-hf
+out=build/phone-artifacts/litert-qwen/float-output
+litert-torch export_hf "$checkpoint" "$out" \
+  --split_cache=True --externalize_embedder=True \
+  --prefill_lengths=128 --cache_length=256 \
+  --model_dtype=float32 --quantization_recipe=none
+python -c 'from litert_torch.generative.export_hf.experimental.litert_lm_npu_compiler.litert_lm_npu_compiler import compile_litertlm; import sys; compile_litertlm(input_litertlm=sys.argv[1], output_litertlm=sys.argv[2], backend="mediatek", soc_model="mt6991", model_name="qwen2")' "$out/model.litertlm" "$out/qwen2.5-0.5b-mt6991.litertlm"
+```
+
+On 1 December 2026, the compiled Qwen bundle was imported into Gallery 1.0.23 and selected in Prompt Lab on the POCO. During initialization, LiteRT logged `kLiteRtStatusErrorNotFound` for NPU accelerator registration. The executor then stopped with `FAILED_PRECONDITION: Input positions not found`. The logs show CPU and GPU accelerator registration for that session. Initialization failed before generation, so there are no Qwen dispatch or timing measurements.
+
+The raw and compiled prefill/decode graphs expose the same `prefill_128` and `decode` inputs. Both take `pos_emb_cos` and `pos_emb_sin` from the auxiliary graph, whose RoPE signatures accept `input_pos`. The compiled graph adds `DISPATCH_OP`. LiteRT-LM 0.18.1's general executor looks for `positions` or `input_pos` in the main graph, which explains the observed error. Gallery 1.0.23 selects its NPU backend explicitly from the model's active accelerator setting. The failed run had no MediaTek dispatch, and the release logs did not report the requested accelerator. A second import with NPU selected and CPU disabled reproduced both errors in a new Gallery process at 13:52:55. The session registered CPU and GPU accelerators and showed no MediaTek dispatch. Gallery's effective backend request remains unverified. An independent runner that explicitly requests `Backend.NPU` and supplies the MediaTek dispatch libraries would isolate Gallery's backend selection.
+
+### Standalone NPU probe
+
+Build the optional app with `./gradlew -PenableLiteRtNpuProbe=true :litert-npu-probe:assembleDebug`. It uses LiteRT-LM Android 0.18.1 to match Gallery and pins the MediaTek runtime AAR to 2.3.2. The module skips Kotlin metadata validation because the published AAR uses Kotlin 2.4 metadata and the project compiler is Kotlin 2.2.
+
+Install the debug APK with ADB and launch it once to create its external files directory. Copy the compiled bundle into that directory and relaunch the probe.
+
+```sh
+adb install -r litert-npu-probe/build/outputs/apk/debug/litert-npu-probe-debug.apk
+adb shell am start -W -n com.example.litertnpuprobe/.ProbeActivity
+adb push build/phone-artifacts/litert-qwen/float-output/qwen2.5-0.5b-mt6991.litertlm \
+  /sdcard/Android/data/com.example.litertnpuprobe/files/
+adb shell am force-stop com.example.litertnpuprobe
+adb shell am start -W -n com.example.litertnpuprobe/.ProbeActivity
+adb logcat -d -s LiteRtNpuProbe litert native tflite
+```
+
+The probe explicitly requests `Backend.NPU`, passes the extracted native-library directory, and runs the default prompt with a 64-token output limit if initialization succeeds. The debug APK built successfully. The first install on the POCO returned `INSTALL_FAILED_USER_RESTRICTED`. A retry installed and launched the APK successfully. The probe opened the 2,226,649,760-byte compiled Qwen bundle and registered the MediaTek NPU accelerator. Both `prefill_128` and `decode` initialized their dispatch delegates, and the version check accepted Neuron 8.2.30 bytecode with the phone's Neuron 8.2.26 runtime. Engine initialization then crashed with a null-pointer `SIGSEGV` in the phone's `libneuronusdk_adapter.mtk.so`. The stack passes through `NeuronCompilation_getSupportedOperations` and `LiteRtCompilerPluginPartition`. No tokens or timings were recorded.
+
+For the precompiled bundle, the probe now packages the MediaTek dispatch library and excludes the MediaTek compiler plugin. The rebuilt APK initialized the same bundle on the POCO in 3,702 ms with dispatch delegates for both prefill and decode. The vendor crash did not recur. The first generation request then failed at the Qwen chat template, where LiteRT-LM’s template engine reported a string-plus-sequence type error at line 23. Generation performance remains unmeasured.
+
+### Qwen text template compatibility
+
+The [adapted template](litert-npu-probe/qwen2.5-text-chat-template.jinja) accepts strings and LiteRT-LM text blocks. With the default prompt, the original template given a string and the adapted template given a text block produced byte-identical rendered prompts and the same 38 token IDs in the pinned Hugging Face tokenizer.
+
+With the export virtual environment active and LiteRT-LM Builder 0.18.1 installed, repack only the chat template metadata from the project root.
+
+```sh
+out=build/phone-artifacts/litert-qwen/float-output
+litert-lm-builder unpack --input "$out/qwen2.5-0.5b-mt6991.litertlm" --output "$out/unpacked"
+python -c 'from litert_lm_builder import LitertLmFileBuilder; import sys; LitertLmFileBuilder.from_toml_file(sys.argv[1], jinja_prompt_template_path=sys.argv[2]).build(open(sys.argv[3], "wb"))' \
+  "$out/unpacked/model.toml" litert-npu-probe/qwen2.5-text-chat-template.jinja \
+  "$out/qwen2.5-0.5b-mt6991-chat.litertlm"
+adb push "$out/qwen2.5-0.5b-mt6991-chat.litertlm" \
+  /sdcard/Android/data/com.example.litertnpuprobe/files/qwen2.5-0.5b-mt6991.litertlm
+```
+
+On the POCO, the repacked bundle initialized in 2,510 ms and generated a response in 1,850 ms wall time with a 64-token output cap. The logs show MediaTek dispatch for the main prefill and decode graphs and CPU XNNPACK delegation in the RoPE, mask, and embedding graphs. The response incorrectly expanded ELSS as “Elusive, Long, Short, and Slow.” The synchronous probe did not measure time to first token or output token count, so the run provides no decode-rate measurement.
