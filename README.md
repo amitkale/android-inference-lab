@@ -239,6 +239,43 @@ In this patch, `FP16` selects the unquantized export and Neuron’s relaxed FP32
 
 The verified POCO run used the standalone MediaTek runner. Gradle integration for launching NeuroPilot from the Android app and clean-clone validation remain pending.
 
+### A16W8 compile and generation check
+
+On 14 December 2026, the DX4 (`mt6991`) export compiled with `-p A16W8` (INT16 activations and INT8 weights), four chunks, and shapes `38t256c` and `1t256c`. The exporter used dummy calibration. The four `.pte` chunks totaled 513 MiB and used a separate 519 MiB FP32 embedding table. SHA-256 checks matched the host files on the POCO.
+
+The standalone NeuroPilot runner loaded the model and generated 64 tokens for “Explain ELSS in two short sentences.” Model setup took 2.407 s, generation took 3.625 s wall time, and 64 decode calls took 2.996 s. The response was incoherent and repetitive and reached the output cap. This single run establishes compile and on-device generation feasibility. Output quality with representative calibration remains untested.
+
+### A16W4 compile and generation check
+
+On 14 December 2026, `-p A16W4` compiled for DX4 (`mt6991`) with INT16 activations, 4-bit weights, dummy calibration, four chunks, and shapes `38t256c` and `1t256c`. The four `.pte` chunks totaled 279 MiB, 46% smaller than the 513 MiB A16W8 chunks. The run reused the separate 519 MiB FP32 embedding table. SHA-256 checks matched the host copies for all four chunks and the embedding table.
+
+On the POCO X8 Pro Max, the standalone NeuroPilot runner processed the same 38-token ELSS prompt and exited successfully after reaching the 64-token output cap. Setup took 1.683 s and generation took 2.211 s wall time, including 1.765 s for 64 decode calls. The response was incoherent and repetitive. These are single-run timings, and output quality with representative calibration remains untested.
+
+The A16W8 rerun reproduced all 64 generated token IDs from its first run. The FP32 XNNPACK baseline generated readable text but misdefined ELSS. The incoherent A16W8 and A16W4 outputs raise a separate concern about whether the quantized export preserves the model’s behavior. Both exports used dummy calibration, so the observations do not isolate a compiler defect from calibration or runtime behavior.
+
+The Qwen2.5-0.5B-Instruct FP32 XNNPACK and unquantized NeuroPilot exports both compiled and generated readable text on their tested phones. The FP32 Android output matched the Python reference across all 60 generated tokens. On the POCO, the NeuroPilot `-p FP16` control reproduced “ELSS stands for ‘End-to-End Security Service’.” on 14 December 2026 and stopped at EOS after 13 tokens. The rerun took 2.026 s for setup and 1.657 s for generation. Both outputs misdefined ELSS. The `FP16` label selects unquantized lowering with Neuron’s relaxed FP32 compilation and FP32 runner tensors. The accelerator’s internal precision remains unverified.
+
+### Qwen2.5-3B-Instruct decode benchmark
+
+On 20 December 2026, the POCO X8 Pro Max (`mt6991`) ran the nine-chunk ExecuTorch NeuroPilot `FP16` export. The runner measured **1.65 tokens/s** during decode (40 calls including EOS in 24.293555 s). Generation took 30.872561 s including prefill, excluding 18.177372 s of model setup. This single run used a 38-token prompt and a 256-token cache. The nine PTEs totaled 6,175,308,544 bytes plus a separate 1,244,659,712-byte FP32 embedding table. The export mode does not verify internal arithmetic precision. The local log is at `build/phone-artifacts/neuropilot/qwen25-3b-fp16/poco-run.log`.
+
+**INT4 estimate only.** Scaling the rounded rate by four gives 6.6 tokens/s if packed weight reads account for all decode time, effective bandwidth stays constant, and unpacking adds no cost. If weight reads account for 80% of decode time and the rest stays fixed, the same model predicts about 4.1 tokens/s. Neither assumption has been measured. A comparable 3B run needs both a timing check and a generation quality check.
+
+### NeuroPilot quantization results
+
+On 14 December 2026, the POCO X8 Pro Max (`mt6991`) ran the Qwen2.5-0.5B unquantized control and three INT16-activation variants. The unquantized control generated readable text and misdefined ELSS. The quantized variants produced incoherent output with dummy calibration.
+
+| Model and mode | DX4 export | POCO result |
+| --- | --- | --- |
+| Qwen2.5-0.5B A16W16, A16W8, A16W4 | All four chunks compiled in each mode | Incoherent output at the 64-token cap. A16W8 reproduced its exact token sequence on rerun. |
+| Qwen2.5-0.5B A8W8, A8W4 | Three of four chunks compiled in each mode | The Neuron compiler service exited while lowering the final chunk. Neither build reached generation. |
+| Qwen2.5-7B A16W4 | All seven chunks compiled after splitting the vocabulary projection and upgrading the host to 64 GB RAM | Generated 64 incoherent tokens in 42.312 s with dummy calibration. |
+| Qwen3-1.7B A16W8, published 2K build | Used the publisher’s four calibrated MT6991 chunks | Got Paris right amid repeated characters and gave a malformed, incorrect ELSS answer. Both runs reached the 64-token cap. |
+
+The results distinguish successful deployment from output quality. A16W16 also degraded, so 4-bit weights alone cannot account for the incoherence. The tests leave activation quantization, compiler lowering, and runtime handling as possible causes.
+
+The Qwen CPU and Vulkan controls used unquantized FP32 graphs. The MediaTek exporter's `FP16` label selects relaxed FP32 lowering with FP32 runner tensors. The public NeuroPilot path exposes INT4 weights with integer activations, and we haven’t verified a native MT6991 path that combines INT4 weights with FP16 or BF16 activations. LiteRT and ExecuTorch have separate compressed-weight paths for mobile CPU or GPU execution. See the [detailed phone experiment notes](Fintech_AI_Pipeline_Lab_Phone_Experiments.md). [ExecuTorch MediaTek precision modes](https://docs.pytorch.org/executorch/stable/android-mediatek.html#quantizer-api) · [LiteRT quantizer recipes](https://github.com/google-ai-edge/LiteRT/blob/main/litert_quantizer/README.md)
+
 ## POCO LiteRT-LM experiment
 
 The first candidate is the LiteRT Community artifact [Gemma3-1B-IT_q4_ekv1280_mt6991.litertlm](https://huggingface.co/litert-community/Gemma3-1B-IT/blob/main/Gemma3-1B-IT_q4_ekv1280_mt6991.litertlm). The filename identifies the Q4 variant, 1280-token KV-cache configuration, and MT6991 target. The model repository requires accepting the Gemma terms before downloading through Hugging Face. The exact file revision and checksum are pending download.
