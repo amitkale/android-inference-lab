@@ -11,6 +11,8 @@ import android.widget.TextView
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -26,6 +28,7 @@ class ProbeActivity : Activity() {
         setContentView(status)
         if (savedInstanceState != null) return
 
+        status.keepScreenOn = true
         val modelDir = getExternalFilesDir(null) ?: filesDir
         thread(name = "litert-npu-probe") {
             try {
@@ -36,10 +39,13 @@ class ProbeActivity : Activity() {
             } catch (error: LinkageError) {
                 Log.e(TAG, "Native runtime could not be loaded", error)
                 runOnUiThread { status.text = error.message }
+            } finally {
+                runOnUiThread { status.keepScreenOn = false }
             }
         }
     }
 
+    @OptIn(ExperimentalApi::class)
     private fun runProbe(model: File) {
         check(model.isFile) { "Model missing at ${model.absolutePath}" }
         val libraryDir = applicationInfo.nativeLibraryDir
@@ -48,6 +54,7 @@ class ProbeActivity : Activity() {
         check(libraries.any { it.startsWith("libLiteRtDispatch_MediaTek") }) {
             "MediaTek dispatch library missing from $libraryDir"
         }
+        ExperimentalFlags.enableBenchmark = true
         val options = EngineConfig(
             modelPath = model.absolutePath,
             backend = Backend.NPU(nativeLibraryDir = libraryDir),
@@ -60,8 +67,17 @@ class ProbeActivity : Activity() {
             Log.i(TAG, "Initialized in ${SystemClock.elapsedRealtime() - initStart} ms")
             engine.createConversation().use { conversation ->
                 val start = SystemClock.elapsedRealtime()
-                val output = conversation.sendMessage(PROMPT, maxOutputToken = 64)
-                val summary = "Generation wall time: ${SystemClock.elapsedRealtime() - start} ms\n$output"
+                val output = conversation.sendMessage(PROMPT, maxOutputToken = 8)
+                val elapsed = SystemClock.elapsedRealtime() - start
+                val summary = buildString {
+                    appendLine("Generation wall time: $elapsed ms")
+                    runCatching { conversation.getBenchmarkInfo() }.onSuccess { stats ->
+                        appendLine("First token: ${stats.timeToFirstTokenInSecond} s")
+                        appendLine("Prefill: ${stats.lastPrefillTokenCount} tokens at ${stats.lastPrefillTokensPerSecond} tok/s")
+                        appendLine("Decode: ${stats.lastDecodeTokenCount} tokens at ${stats.lastDecodeTokensPerSecond} tok/s")
+                    }.onFailure { Log.w(TAG, "Token metrics unavailable", it) }
+                    append(output)
+                }
                 Log.i(TAG, summary)
                 runOnUiThread { status.text = summary }
             }
@@ -70,7 +86,7 @@ class ProbeActivity : Activity() {
 
     private companion object {
         const val TAG = "LiteRtNpuProbe"
-        const val MODEL_NAME = "qwen2.5-0.5b-mt6991.litertlm"
+        const val MODEL_NAME = "gemma-4-e4b-it-mt6991-c512-p32-emb4-8.litertlm"
         const val PROMPT = "Explain ELSS in two short sentences."
     }
 }

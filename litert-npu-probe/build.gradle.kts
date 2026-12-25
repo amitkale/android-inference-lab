@@ -22,12 +22,12 @@ android {
 
 kotlin {
     compilerOptions {
-        // The published 0.18.1 AAR uses Kotlin 2.4 metadata.
+        // The published 0.20.1 AAR uses Kotlin 2.4 metadata.
         freeCompilerArgs.add("-Xskip-metadata-version-check")
     }
 }
 
 dependencies {
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.1")
-    implementation("com.google.ai.edge.litert:litert-npu-runtime-mediatek:2.3.2")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-mediatek:2.4.0")
 }

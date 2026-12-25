@@ -316,6 +316,8 @@ The raw and compiled prefill/decode graphs expose the same `prefill_128` and `de
 
 ### Standalone NPU probe
 
+The following Qwen commands describe an earlier probe configuration. The [current E4B experiment](#gemma-4-e4b-on-the-poco-x8-pro-max) uses a different model filename, runtime and output limit.
+
 Build the optional app with `./gradlew -PenableLiteRtNpuProbe=true :litert-npu-probe:assembleDebug`. It uses LiteRT-LM Android 0.18.1 to match Gallery and pins the MediaTek runtime AAR to 2.3.2. The module skips Kotlin metadata validation because the published AAR uses Kotlin 2.4 metadata and the project compiler is Kotlin 2.2.
 
 Install the debug APK with ADB and launch it once to create its external files directory. Copy the compiled bundle into that directory and relaunch the probe.
@@ -351,3 +353,37 @@ adb push "$out/qwen2.5-0.5b-mt6991-chat.litertlm" \
 ```
 
 On the POCO, the repacked bundle initialized in 2,510 ms and generated a response in 1,850 ms wall time with a 64-token output cap. The logs show MediaTek dispatch for the main prefill and decode graphs and CPU XNNPACK delegation in the RoPE, mask, and embedding graphs. The response incorrectly expanded ELSS as “Elusive, Long, Short, and Slow.” The synchronous probe did not measure time to first token or output token count, so the run provides no decode-rate measurement.
+
+## Gemma 4 E4B on the POCO X8 Pro Max
+
+On 25 December 2026, the optional [LiteRT-LM probe](litert-npu-probe/src/main/java/com/example/litertnpuprobe/ProbeActivity.kt) completed an eight-token request on the MediaTek MT6991. **The response was incoherent and decode averaged 0.071 tokens/s** (about 14 seconds per token). Quantizing the embedding tables reduced the bundle by 39%. Initialization still took about 2 minutes 24 seconds.
+
+### How we got here
+
+1. **Select a model and compiler.** The previous Gemma 4 12B build compiled, but Android killed it during setup on the 12 GB phone. Qwen2.5-7B failed during MediaTek compilation, and the experimental upstream Qwen calibration stalled under host memory pressure. For E4B we used the public LiteRT 2.4.0 AOT compiler and MediaTek package on Linux, then LiteRT-LM Android 0.20.1 with the 2.4.0 MediaTek dispatch runtime on the phone. No standalone NeuroPilot SDK installation was needed.
+2. **Export the text model.** A reduced, randomly initialized model first verified the pipeline with 162 dispatch operations. We then verified [Google’s full E4B IT checkpoint](https://huggingface.co/google/gemma-4-E4B-it/tree/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c) by SHA-256 and exported with LiteRT Torch v2, FP16 tracing, a split 512-token KV cache and 32-token prefill. E4B requires both a token embedder and a per-layer embedder. We excluded vision and audio.
+3. **Calibrate and compile.** We ran four prompts and four decode steps per prompt on the BF16 source model. We mapped 947 activation ranges to the exported graph and converted 344 constant projection buffers to A16W4 (16-bit activations, 4-bit weights). The 2.2 GiB decoder compiled with MediaTek v8, L1 cache optimization, turbo boost, low latency and Gemma optimizations. We packaged it with the tokenizer, auxiliary graph and embedders, then patched the dispatch references to point to individual Neuron payloads.
+4. **Reduce embedding storage.** The first run used two FP16 tables totaling 6.5 GiB. We kept the compiled decoder unchanged and quantized each embedding row independently. The main INT4 table scored 0.988 on the sampled decode input and 0.984 on prefill against FP16. The per-layer INT4 table scored 0.945 on the decode sample, below our 0.95 screening threshold. INT8 scored above 0.9998 on both samples, so we used INT8 for that table. These checks cover sampled embedding outputs only.
+
+### Foreground benchmark
+
+Both runs used the prompt “Explain ELSS in two short sentences.” We verified each transferred bundle by SHA-256, launched the probe in the foreground and requested `Backend.NPU`. The engine token budget was 256. Each column represents one run.
+
+| Measurement | FP16 token and per-layer tables | INT4 token and INT8 per-layer tables |
+|---|---:|---:|
+| Bundle size | 9.10 GiB | 5.55 GiB |
+| Output limit | 64 tokens | 8 tokens |
+| Engine initialization | 142.676 s | 143.727 s |
+| Request outcome | 10-minute session deadline exceeded | 8 tokens returned |
+| Generation wall time, excluding initialization | Unavailable | 227.156 s |
+| Time to first token | Unavailable | 127.891 s |
+| Prefill | Unavailable | 17 tokens at 0.149 tokens/s |
+| Decode | Unavailable | 8 tokens at 0.071 tokens/s |
+
+The eight-token response was `article choseeyededingeyedapozent`. The first request returned `DEADLINE_EXCEEDED` and produced no usable response or throughput measurement. Android kept the process alive.
+
+The MediaTek delegate took 375 decode nodes and 238 prefill nodes. XNNPACK also took 3,083 decode nodes and 2,062 prefill nodes. Execution therefore used both the NPU and CPU. Node counts do not measure time spent on either processor.
+
+**What remains unresolved.** The output limit changed between runs, so we cannot attribute completion or a speed improvement to smaller embeddings. The FP16 run returned no text to compare. Repeat it with the same eight-token limit and compare first-token logits against the BF16 reference and the uncompiled A16W4 graph to isolate where the output diverges.
+
+See the [MT6991 build and deployment instructions](tools/mt6991/README.md#gemma-4-e4b-it-text-experiment). Local evidence under `build/e4b/` includes `cal.log`, `quant.log`, `compile.log`, `poco-init.log`, `poco.log` and `poco48.log`. These generated files are outside version control.
